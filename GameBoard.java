@@ -2,6 +2,7 @@ import java.awt.BasicStroke;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Graphics;
@@ -15,18 +16,21 @@ import java.awt.geom.AffineTransform;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.Rectangle2D;
+import java.util.List;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.SwingConstants;
+import javax.swing.SwingUtilities;
 
-/** Hexagonal Minesweeper rendered as isometric Minecraft-style blocks. */
+/** Hexagonal Minesweeper rendered as isometric Minecraft-style blocks, with timed modes. */
 public class GameBoard extends JPanel{
     private static final double MAX_RADIUS = 26;
     private static final int MARGIN = 10;
     private static final Color OUTLINE = new Color(30, 30, 30);
     private static final Color INK = new Color(26, 26, 26);
+    private static final Color DANGER = new Color(215, 30, 30);
 
     private static final Color[] NUMBER_COLORS = {
         null,
@@ -38,19 +42,35 @@ public class GameBoard extends JPanel{
         new Color(0, 135, 140)    // 6
     };
 
+    private final Difficulty difficulty;
+    private final GameMode mode;
+    private final Runnable onHome;
     private final MinesweeperGame game;
     private final HexGridPanel hexPanel;
     private final JLabel statusLabel = new JLabel("Click a square to start", SwingConstants.CENTER);
     private final JLabel mineLabel = new JLabel();
+    private final JLabel timerLabel = new JLabel(" ", SwingConstants.CENTER);
+    private final Color timerDefaultColor;
 
-    public GameBoard(int rows, int cols, int mineCount){
+    // Worker threads. Only touched on the event thread.
+    private GameTimerRunnable timer;
+    private Thread timerThread;
+    private Thread explosionThread;
+    private String resultNote = "";
+
+    public GameBoard(Difficulty difficulty, GameMode mode, Runnable onHome){
         super(new BorderLayout(8, 8));
-        game = new MinesweeperGame(rows, cols, mineCount);
-        hexPanel = new HexGridPanel(chooseRadius(rows, cols));
+        this.difficulty = difficulty;
+        this.mode = mode;
+        this.onHome = onHome;
+        game = new MinesweeperGame(difficulty.getRows(), difficulty.getCols(), difficulty.getMines());
+        hexPanel = new HexGridPanel(chooseRadius(difficulty.getRows(), difficulty.getCols()));
+        timerDefaultColor = timerLabel.getForeground();
 
         setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
         add(createHeader(), BorderLayout.NORTH);
         add(hexPanel, BorderLayout.CENTER);
+        resetTimerLabel();
         refreshBoard();
     }
 
@@ -58,25 +78,43 @@ public class GameBoard extends JPanel{
     private static double chooseRadius(int rows, int cols){
         Dimension screen = Toolkit.getDefaultToolkit().getScreenSize();
         double availW = screen.width * 0.92 - 2 * MARGIN - 20;
-        double availH = screen.height * 0.80 - 2 * MARGIN - 80;
+        double availH = screen.height * 0.80 - 2 * MARGIN - 100;
         double rW = availW / (Math.sqrt(3) * (cols + 0.5));
         double rH = availH / (1.5 * (rows - 1) + 2);
         double r = Math.floor(Math.min(MAX_RADIUS, Math.min(rW, rH)));
         return Math.max(10, r);
     }
 
+    // ------------------------------------------------------------------ header
+
     private JPanel createHeader(){
-        JPanel header = new JPanel(new BorderLayout(8, 0));
         JButton restartButton = new JButton("New Game");
         restartButton.setFocusable(false);
-        restartButton.addActionListener(e -> { game.reset(); refreshBoard(); });
+        restartButton.addActionListener(e -> restart());
 
-        statusLabel.setFont(statusLabel.getFont().deriveFont(Font.BOLD, 14f));
+        JButton homeButton = new JButton("Home");
+        homeButton.setFocusable(false);
+        homeButton.addActionListener(e -> {
+            shutdown();
+            onHome.run();
+        });
+
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        buttons.add(restartButton);
+        buttons.add(homeButton);
+
+        timerLabel.setFont(new Font(Font.MONOSPACED, Font.BOLD, 20));
         mineLabel.setHorizontalAlignment(SwingConstants.RIGHT);
+        statusLabel.setFont(statusLabel.getFont().deriveFont(Font.BOLD, 14f));
 
+        JPanel top = new JPanel(new BorderLayout(8, 0));
+        top.add(buttons, BorderLayout.WEST);
+        top.add(timerLabel, BorderLayout.CENTER);
+        top.add(mineLabel, BorderLayout.EAST);
+
+        JPanel header = new JPanel(new BorderLayout(0, 4));
+        header.add(top, BorderLayout.NORTH);
         header.add(statusLabel, BorderLayout.CENTER);
-        header.add(mineLabel, BorderLayout.EAST);
-        header.add(restartButton, BorderLayout.WEST);
         return header;
     }
 
@@ -84,13 +122,145 @@ public class GameBoard extends JPanel{
         switch(game.getStatus()){
             case READY:   statusLabel.setText("Click a square to start"); break;
             case PLAYING: statusLabel.setText("Game in progress"); break;
-            case WON:     statusLabel.setText("You won! Well done."); break;
-            case LOST:    statusLabel.setText("Boom! You hit a mine."); break;
+            case WON:
+                statusLabel.setText(resultNote.isEmpty() ? "You won! Well done." : resultNote);
+                break;
+            case LOST:
+                statusLabel.setText(resultNote.isEmpty() ? "Boom! You hit a mine." : resultNote);
+                break;
             default:      statusLabel.setText("");
         }
         mineLabel.setText("Mines: " + game.getMineCount() + "   Flags: " + game.getFlagCount());
         hexPanel.repaint();
     }
+
+    // ------------------------------------------------------- lifecycle / threads
+
+    /** Starts a fresh board in the same mode and difficulty. */
+    private void restart(){
+        stopTimer();
+        cancelExplosion();
+        game.reset();               // also bumps the generation id, killing stale callbacks
+        resultNote = "";
+        hexPanel.clearFlash();
+        resetTimerLabel();
+        refreshBoard();
+    }
+
+    /** Stops every worker thread. Call before this board is thrown away (Home). */
+    public void shutdown(){
+        stopTimer();
+        cancelExplosion();
+        game.invalidateGeneration();
+    }
+
+    private void startTimer(){
+        if(mode == GameMode.CLASSIC) return;
+        stopTimer();
+        GameTimerRunnable task = new GameTimerRunnable(mode, difficulty.getTimeLimitMillis(),
+            new GameTimerRunnable.Listener(){
+                @Override public void onTick(long elapsedMillis){ updateTimerLabel(elapsedMillis); }
+                @Override public void onTimeUp(){ handleTimeUp(); }
+            });
+        Thread thread = new Thread(task, "game-timer");
+        thread.setDaemon(true);
+        timer = task;
+        timerThread = thread;
+        thread.start();
+    }
+
+    private void stopTimer(){
+        if(timer != null) timer.stop();
+        if(timerThread != null) timerThread.interrupt();
+        timer = null;
+        timerThread = null;
+    }
+
+    private void cancelExplosion(){
+        if(explosionThread != null) explosionThread.interrupt();
+        explosionThread = null;
+    }
+
+    private void startExplosion(int originRow, int originCol){
+        cancelExplosion();
+        MineExplosionRunnable task = new MineExplosionRunnable(
+            game, originRow, originCol,
+            wave -> hexPanel.showFlash(wave),
+            () -> hexPanel.clearFlash());
+        Thread thread = new Thread(task, "mine-explosion");
+        thread.setDaemon(true);
+        explosionThread = thread;
+        thread.start();
+    }
+
+    // ------------------------------------------------------------ game events
+
+    /** Runs after every click: starts the clock and reacts to a win or a loss. */
+    private void afterPlayerAction(GameStatus before, int row, int col){
+        GameStatus after = game.getStatus();
+        if(before == GameStatus.READY && after != GameStatus.READY) startTimer();
+        if(before != after){
+            if(after == GameStatus.WON) handleWin();
+            else if(after == GameStatus.LOST) handleMineHit(row, col);
+        }
+        refreshBoard();
+    }
+
+    private void handleWin(){
+        long elapsed = timer != null ? timer.getElapsedMillis() : 0L;
+        stopTimer();
+        if(mode == GameMode.SPEEDRUN){
+            updateTimerLabel(elapsed);
+            boolean newBest = HighScores.submit(difficulty, elapsed);
+            resultNote = "You won in " + GameTimerRunnable.format(elapsed) + "!"
+                       + (newBest ? " New best time!" : "");
+        } else if(mode == GameMode.TIMED){
+            updateTimerLabel(elapsed);
+            long left = Math.max(0L, difficulty.getTimeLimitMillis() - elapsed);
+            resultNote = "You won with " + GameTimerRunnable.format(left) + " to spare!";
+        }
+    }
+
+    private void handleMineHit(int row, int col){
+        if(timer != null) updateTimerLabel(timer.getElapsedMillis());
+        stopTimer();
+        resultNote = "Boom! You hit a mine.";
+        startExplosion(row, col);
+    }
+
+    /** Called on the event thread when the Timed countdown reaches zero. */
+    private void handleTimeUp(){
+        int[] origin = game.timeOut();
+        if(origin == null) return;
+        stopTimer();
+        timerLabel.setText(GameTimerRunnable.format(0));
+        timerLabel.setForeground(DANGER);
+        resultNote = "Time's up! Everything explodes!";
+        startExplosion(origin[0], origin[1]);
+        refreshBoard();
+    }
+
+    private void resetTimerLabel(){
+        timerLabel.setForeground(timerDefaultColor);
+        switch(mode){
+            case SPEEDRUN: timerLabel.setText(GameTimerRunnable.format(0)); break;
+            case TIMED:    timerLabel.setText(GameTimerRunnable.format(difficulty.getTimeLimitMillis())); break;
+            default:       timerLabel.setText(" ");
+        }
+    }
+
+    private void updateTimerLabel(long elapsedMillis){
+        if(mode == GameMode.SPEEDRUN){
+            timerLabel.setText(GameTimerRunnable.format(elapsedMillis));
+        } else if(mode == GameMode.TIMED){
+            long remaining = Math.max(0L, difficulty.getTimeLimitMillis() - elapsedMillis);
+            long shown = ((remaining + 99L) / 100L) * 100L;   // round up so 00:00.0 means "out of time"
+            timerLabel.setText(GameTimerRunnable.format(shown));
+            timerLabel.setForeground(remaining < 10_000L ? DANGER : timerDefaultColor);
+        }
+    }
+
+    // --------------------------------------------------------------- drawing
 
     /**
      * A parallelogram face described by an origin and two edge vectors:
@@ -135,9 +305,11 @@ public class GameBoard extends JPanel{
         private final double rowH;
         private final int rows;
         private final int cols;
+        private final int boardWidth;
         private final double[][] centerX;
         private final double[][] centerY;
         private final Polygon[][] hexes;
+        private final boolean[][] flash;     // mines of the wave that is exploding right now
 
         HexGridPanel(double radius){
             this.rad = radius;
@@ -148,6 +320,7 @@ public class GameBoard extends JPanel{
             centerX = new double[rows][cols];
             centerY = new double[rows][cols];
             hexes = new Polygon[rows][cols];
+            flash = new boolean[rows][cols];
 
             for(int r = 0; r < rows; r++){
                 for(int c = 0; c < cols; c++){
@@ -167,20 +340,22 @@ public class GameBoard extends JPanel{
 
             setBackground(new Color(35, 38, 45));
             setOpaque(true);
-            int width = (int) Math.ceil(cols * hexW + hexW / 2.0 + 2 * MARGIN);
+            boardWidth = (int) Math.ceil(cols * hexW + hexW / 2.0 + 2 * MARGIN);
             int height = (int) Math.ceil((rows - 1) * rowH + 2 * rad + 2 * MARGIN);
-            setPreferredSize(new Dimension(width, height));
+            setPreferredSize(new Dimension(boardWidth, height));
 
             addMouseListener(new MouseAdapter(){
                 @Override
                 public void mousePressed(MouseEvent e){
+                    int mx = e.getX() - offsetX();
+                    int my = e.getY();
                     for(int r = 0; r < rows; r++){
                         for(int c = 0; c < cols; c++){
-                            if(hexes[r][c].contains(e.getX(), e.getY())){
-                                if(e.getButton() == MouseEvent.BUTTON1) game.reveal(r, c);
-                                else if(e.getButton() == MouseEvent.BUTTON3) game.toggleFlag(r, c);
-                                refreshBoard();
-                                repaint();
+                            if(hexes[r][c].contains(mx, my)){
+                                GameStatus before = game.getStatus();
+                                if(SwingUtilities.isLeftMouseButton(e)) game.reveal(r, c);
+                                else if(SwingUtilities.isRightMouseButton(e)) game.toggleFlag(r, c);
+                                afterPlayerAction(before, r, c);
                                 return;
                             }
                         }
@@ -189,12 +364,30 @@ public class GameBoard extends JPanel{
             });
         }
 
+        /** Keeps the board centered if the window is wider than the board (long header). */
+        private int offsetX(){
+            return Math.max(0, (getWidth() - boardWidth) / 2);
+        }
+
+        /** Highlights the given mines as the wave that is detonating, then repaints. */
+        void showFlash(List<int[]> wave){
+            for(boolean[] line : flash) java.util.Arrays.fill(line, false);
+            for(int[] p : wave) flash[p[0]][p[1]] = true;
+            repaint();
+        }
+
+        void clearFlash(){
+            for(boolean[] line : flash) java.util.Arrays.fill(line, false);
+            repaint();
+        }
+
         @Override
         protected void paintComponent(Graphics g){
             super.paintComponent(g);
             Graphics2D g2 = (Graphics2D) g.create();
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+            g2.translate(offsetX(), 0);
             for(int r = 0; r < rows; r++)
                 for(int c = 0; c < cols; c++)
                     drawCell(g2, r, c);
@@ -231,6 +424,15 @@ public class GameBoard extends JPanel{
 
             if(cell.isRevealed() && !cell.hasMine() && cell.getAdjacentMines() > 0)
                 drawNumber(g2, x, y, cell.getAdjacentMines());
+
+            // Blast flash on the mines that are going off in the current domino wave
+            if(flash[r][c]){
+                g2.setColor(new Color(255, 205, 60, 150));
+                g2.fill(hexes[r][c]);
+                g2.setColor(new Color(255, 255, 215, 235));
+                g2.setStroke(new BasicStroke(2f));
+                g2.draw(hexes[r][c]);
+            }
         }
 
         private void fill(Graphics2D g2, Polygon p, Color color){
